@@ -49,6 +49,8 @@ pub struct RunContext<'a> {
     /// profdata but belongs to *different* object files, so `llvm-cov export`
     /// must be told about all of them (via `-object`) to map their source.
     pub objects: &'a [PathBuf],
+    /// The binaries support LLVM's continuous mode (`%c`).
+    pub continuous: bool,
 }
 
 /// Run a single test by exact name with a unique profraw, then export LCOV.
@@ -79,7 +81,11 @@ pub fn run_single(
     // the spawned binary silently vanishes.  With `%p` each process writes its
     // own `<hash>.<pid>.profraw`; all of them are merged below so the spawned
     // binary's coverage is attributed to this test.
-    let profraw_pattern = ctx.staging.join(format!("{hash}.%p.profraw"));
+    //
+    // `%c` (continuous mode) keeps the counters in the mapped file, so children
+    // the test kills still count; without it they are only written at exit.
+    let c = if ctx.continuous { "%c" } else { "" };
+    let profraw_pattern = ctx.staging.join(format!("{hash}.%p{c}.profraw"));
     let output = Command::new(target_exe)
         .current_dir(cwd)
         .arg("--exact")

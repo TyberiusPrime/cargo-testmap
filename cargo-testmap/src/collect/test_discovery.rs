@@ -1,4 +1,4 @@
-use crate::collect::llvm::coverage_env;
+use crate::collect::llvm::{coverage_env, enable_continuous};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -36,19 +36,41 @@ pub struct TestCase {
 /// with *every* executable the build produced (test harnesses, regular bin
 /// targets, …).  The full executable list is needed later so that `llvm-cov
 /// export` can map source coverage belonging to binaries a test *spawns*
-/// (via `CARGO_BIN_EXE_*`), which are not test harnesses themselves.
+/// (via `CARGO_BIN_EXE_*`), which are not test harnesses themselves. The last
+/// value says whether the binaries support continuous mode (`%c`).
 pub fn build_targets(
     dir: &Path,
     cargo_args: &[String],
     cov_target_dir: &str,
     verbose: bool,
-) -> Result<(Vec<TestTarget>, Vec<PathBuf>)> {
-    let cov_env = coverage_env(dir, Some(cov_target_dir))?;
+) -> Result<(Vec<TestTarget>, Vec<PathBuf>, bool)> {
+    let mut cov_env = coverage_env(dir, Some(cov_target_dir))?;
+    let continuous = enable_continuous(&mut cov_env);
+    discard_other_flags(Path::new(cov_target_dir), &cov_env)?;
     let (targets, objects) = build_and_collect(dir, cargo_args, &cov_env, cov_target_dir, verbose)?;
     if targets.is_empty() {
         anyhow::bail!("no test binaries were produced; is there a `#[test]` in the project?");
     }
-    Ok((targets, objects))
+    Ok((targets, objects, continuous))
+}
+
+/// Delete the instrumented build in `target` if it was made with other compiler
+/// flags. cargo-llvm-cov may pass its flags through a rustc wrapper, where cargo
+/// doesn't see them change, and would reuse binaries without the new ones.
+fn discard_other_flags(target: &Path, cov_env: &BTreeMap<String, String>) -> Result<()> {
+    let flags: String = cov_env
+        .iter()
+        .filter(|(k, _)| k.ends_with("RUSTFLAGS"))
+        .map(|(k, v)| format!("{k}={v}\n"))
+        .collect();
+    let stamp = target.join(".testmap-flags");
+    if target.exists() && std::fs::read_to_string(&stamp).ok().as_ref() != Some(&flags) {
+        eprintln!("→ compiler flags changed: rebuilding everything");
+        std::fs::remove_dir_all(target)
+            .with_context(|| format!("deleting {}", target.display()))?;
+    }
+    std::fs::create_dir_all(target)?;
+    std::fs::write(&stamp, flags).with_context(|| format!("writing {}", stamp.display()))
 }
 
 #[derive(Deserialize)]
@@ -203,4 +225,30 @@ pub fn list_tests(target: &TestTarget) -> Result<Vec<TestCase>> {
         });
     }
     Ok(cases)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_with_other_flags_is_discarded() {
+        let dir = std::env::temp_dir().join(format!("testmap-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = |flags: &str| BTreeMap::from([("RUSTFLAGS".to_string(), flags.to_string())]);
+        let built = dir.join("built");
+
+        // From a version that left no stamp.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&built, "").unwrap();
+        discard_other_flags(&dir, &env("a")).unwrap();
+        assert!(!built.exists());
+
+        std::fs::write(&built, "").unwrap();
+        discard_other_flags(&dir, &env("a")).unwrap();
+        assert!(built.exists(), "same flags: kept");
+        discard_other_flags(&dir, &env("b")).unwrap();
+        assert!(!built.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

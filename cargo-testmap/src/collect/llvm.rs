@@ -120,6 +120,31 @@ pub fn coverage_env(dir: &Path, target_dir: Option<&str>) -> Result<BTreeMap<Str
     Ok(map)
 }
 
+/// Compile the instrumented binaries so that they support LLVM's *continuous
+/// mode* (`%c` in `LLVM_PROFILE_FILE`): counters live in the memory-mapped
+/// profile instead of being written at exit, so the coverage of processes that
+/// are killed or `_exit` counts too. On Linux that needs relocatable counters.
+///
+/// Appends the flag to the variable of `env` (from [`coverage_env`]) that
+/// carries `-Cinstrument-coverage`; which one depends on the cargo-llvm-cov
+/// version. Setting `RUSTFLAGS` ourselves would override the project's
+/// `.cargo/config.toml`. Returns whether `%c` may be used.
+pub fn enable_continuous(env: &mut BTreeMap<String, String>) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let Some((key, flags)) = env
+        .iter_mut()
+        .find(|(k, v)| k.ends_with("RUSTFLAGS") && v.contains("instrument-coverage"))
+    else {
+        return false;
+    };
+    // Only plain RUSTFLAGS is separated by spaces, the encoded ones by 0x1f.
+    flags.push(if key == "RUSTFLAGS" { ' ' } else { '\x1f' });
+    flags.push_str("-Cllvm-args=-runtime-counter-relocation");
+    true
+}
+
 /// Locate the workspace root via `cargo metadata`.
 pub fn workspace_root(dir: &Path) -> Result<PathBuf> {
     let out = Command::new("cargo")
@@ -144,4 +169,38 @@ pub fn workspace_root(dir: &Path) -> Result<PathBuf> {
         .and_then(|s| s.as_str())
         .ok_or_else(|| anyhow!("metadata has no workspace_root"))?;
     Ok(PathBuf::from(root))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn enabled(key: &str, flags: &str) -> (bool, String) {
+        let mut env = BTreeMap::from([(key.to_string(), flags.to_string())]);
+        let ok = enable_continuous(&mut env);
+        (ok, env.remove(key).unwrap())
+    }
+
+    #[test]
+    fn continuous_mode_extends_the_instrumentation_flags() {
+        let flag = "-Cllvm-args=-runtime-counter-relocation";
+        assert_eq!(
+            enabled("RUSTFLAGS", "-C instrument-coverage"),
+            (true, format!("-C instrument-coverage {flag}"))
+        );
+        for key in [
+            "CARGO_ENCODED_RUSTFLAGS",
+            "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
+        ] {
+            assert_eq!(
+                enabled(key, "-Cinstrument-coverage\x1f--cfg=coverage"),
+                (true, format!("-Cinstrument-coverage\x1f--cfg=coverage\x1f{flag}"))
+            );
+        }
+    }
+
+    #[test]
+    fn no_continuous_mode_without_known_flags() {
+        assert_eq!(enabled("OTHER", "x"), (false, "x".to_string()));
+    }
 }

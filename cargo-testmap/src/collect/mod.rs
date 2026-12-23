@@ -94,7 +94,7 @@ pub fn run(args: CollectArgs) -> Result<()> {
     }
     cargo_select.extend(args.opts.cargo_args.iter().cloned());
     eprintln!("→ building instrumented test binaries…");
-    let (built_targets, objects) = test_discovery::build_targets(
+    let (built_targets, objects, continuous) = test_discovery::build_targets(
         &dir,
         &cargo_select,
         &cov_target_dir_str,
@@ -172,6 +172,7 @@ pub fn run(args: CollectArgs) -> Result<()> {
         staging: &staging,
         workspace_root: &workspace_root,
         objects: &objects,
+        continuous,
     };
 
     let results: Vec<Option<(usize, TestCoverage)>> = indexed
