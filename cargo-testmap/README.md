@@ -182,7 +182,7 @@ src/
 
 ## Changelog
 
-### Unreleased
+### 0.2.1
 - Coverage of processes that a test kills (or that `_exit`) is no longer lost (Linux)
 
 ### 0.2.0
